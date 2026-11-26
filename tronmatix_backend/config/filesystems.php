@@ -74,6 +74,19 @@ return [
             'report' => false,
         ],
 
+        // S3-compatible bucket (Cloudflare R2, AWS S3, MinIO, ...) that the
+        // db:backup command uploads gzipped SQL dumps to.
+        'backups' => [
+            'driver' => 's3',
+            'key' => env('DB_BACKUP_KEY', env('AWS_ACCESS_KEY_ID')),
+            'secret' => env('DB_BACKUP_SECRET', env('AWS_SECRET_ACCESS_KEY')),
+            'region' => env('DB_BACKUP_REGION', env('AWS_DEFAULT_REGION')),
+            'bucket' => env('DB_BACKUP_BUCKET'),
+            'endpoint' => env('DB_BACKUP_ENDPOINT', env('AWS_ENDPOINT')),
+            'use_path_style_endpoint' => env('DB_BACKUP_USE_PATH_STYLE_ENDPOINT', true),
+            'throw' => true,
+        ],
+
     ],
 
     /*
