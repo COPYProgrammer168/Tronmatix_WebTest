@@ -26,9 +26,22 @@ class BackupDatabase extends Command
             return self::FAILURE;
         }
 
-        $filepath = match ($driver) {
-            'sqlite' => $this->backupSqlite($backupDir),
-            'pgsql' => $this->backupPostgres($backupDir),
+        $database = DB::connection()->getConfig('database');
+
+        // A real, non-empty SQLite file can be snapshotted with VACUUM INTO.
+        // Anything else (a Turso/libSQL URL, :memory:, or a remote server) is
+        // dumped logically through the live connection instead.
+        $sqliteFile = $driver === 'sqlite'
+            && is_string($database)
+            && $database !== ''
+            && $database !== ':memory:'
+            && is_file($database)
+            && filesize($database) > 0;
+
+        $filepath = match (true) {
+            $sqliteFile => $this->backupSqlite($backupDir),
+            $driver === 'pgsql' => $this->backupPostgres($backupDir),
+            in_array($driver, ['sqlite', 'libsql', 'turso'], true) => $this->backupLogical($backupDir, $driver),
             default => $this->unsupportedDriver($driver),
         };
 
@@ -147,6 +160,131 @@ class BackupDatabase extends Command
         return null;
     }
 
+    /**
+     * Produce a portable SQL dump through the active connection. Used for
+     * Turso/libSQL and any non-file SQLite database where VACUUM INTO is not
+     * available. The dump can be replayed with `sqlite3 < file.sql` (or the
+     * db:restore command once libSQL restore support is added).
+     */
+    private function backupLogical(string $backupDir, string $driver): ?string
+    {
+        $filename = 'database_'.now()->format('Y-m-d_His_u').'.sql';
+        $filepath = $backupDir.DIRECTORY_SEPARATOR.$filename;
+        $handle = null;
+
+        try {
+            $tables = $this->listSqliteTables();
+
+            $handle = fopen($filepath, 'wb');
+
+            if ($handle === false) {
+                throw new \RuntimeException("could not open {$filepath} for writing");
+            }
+
+            fwrite($handle, "-- Logical database backup (driver: {$driver})\n");
+            fwrite($handle, '-- Generated: '.now()->toDateTimeString()."\n");
+            fwrite($handle, '-- Tables: '.count($tables)."\n\n");
+
+            foreach ($tables as $table) {
+                $this->dumpSqliteTable($handle, $table);
+            }
+
+            fclose($handle);
+            $handle = null;
+        } catch (\Throwable $e) {
+            if (is_resource($handle)) {
+                fclose($handle);
+            }
+
+            @unlink($filepath);
+            $this->error('Logical backup failed: '.$e->getMessage());
+
+            return null;
+        }
+
+        if (! is_file($filepath) || filesize($filepath) === 0) {
+            @unlink($filepath);
+            $this->error('Logical backup failed: the dump was empty.');
+
+            return null;
+        }
+
+        $this->info("Backup created: {$filepath} ({$this->formatSize(filesize($filepath))})");
+
+        return $filepath;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function listSqliteTables(): array
+    {
+        $rows = DB::select(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        );
+
+        return array_map(static fn ($row) => (string) $row->name, $rows);
+    }
+
+    private function dumpSqliteTable($handle, string $table): void
+    {
+        $quoted = $this->quoteIdentifier($table);
+
+        $createRow = DB::selectOne(
+            'SELECT sql FROM sqlite_master WHERE type = ? AND name = ?',
+            ['table', $table]
+        );
+        $createSql = $createRow?->sql ?? null;
+
+        fwrite($handle, "-- Table: {$table}\n");
+        fwrite($handle, 'DROP TABLE IF EXISTS '.$quoted.";\n");
+
+        if (is_string($createSql) && $createSql !== '') {
+            fwrite($handle, rtrim($createSql, " \t\n\r;").";\n");
+        }
+
+        foreach (DB::select('SELECT * FROM '.$quoted) as $row) {
+            $data = (array) $row;
+            $columns = array_map(
+                fn ($column) => $this->quoteIdentifier((string) $column),
+                array_keys($data)
+            );
+            $values = array_map(
+                fn ($value) => $this->quoteValue($value),
+                array_values($data)
+            );
+
+            fwrite(
+                $handle,
+                'INSERT INTO '.$quoted.' ('.implode(', ', $columns).') VALUES ('.implode(', ', $values).");\n"
+            );
+        }
+
+        fwrite($handle, "\n");
+    }
+
+    private function quoteIdentifier(string $identifier): string
+    {
+        return '"'.str_replace('"', '""', $identifier).'"';
+    }
+
+    private function quoteValue(mixed $value): string
+    {
+        if ($value === null) {
+            return 'NULL';
+        }
+
+        if (is_int($value) || is_float($value)) {
+            return (string) $value;
+        }
+
+        if (is_bool($value)) {
+            return $value ? '1' : '0';
+        }
+
+        return "'".str_replace("'", "''", (string) $value)."'";
+    }
+
     private function uploadToOffsite(string $filepath): void
     {
         $diskName = config('db-backup.offsite_disk');
@@ -159,7 +297,8 @@ class BackupDatabase extends Command
         $latest = (string) config('db-backup.offsite_latest');
 
         if ($latest === '') {
-            $latest = DB::connection()->getDriverName() === 'pgsql' ? 'latest.sql' : 'latest.sqlite';
+            $extension = pathinfo($filepath, PATHINFO_EXTENSION) ?: 'sqlite';
+            $latest = 'latest.'.$extension;
         }
 
         $remote = ($prefix !== '' ? $prefix.'/' : '').$latest;

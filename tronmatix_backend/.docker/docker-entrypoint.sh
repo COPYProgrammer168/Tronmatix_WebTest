@@ -16,38 +16,51 @@ fi
 
 # Prepare SQLite data + backup directories on the persistent disk.
 DB_FILE=""
+DB_IS_LOCAL_FILE=0
 if [ "${DB_CONNECTION:-sqlite}" = "sqlite" ]; then
     DB_FILE="${DB_DATABASE:-/var/www/html/database/database.sqlite}"
-    DB_DIR="$(dirname "$DB_FILE")"
-    BACKUP_DIR="${DB_BACKUP_PATH:-/var/www/html/storage/app/backups}"
 
-    echo ">>> Ensuring SQLite paths: $DB_DIR and $BACKUP_DIR"
-    mkdir -p "$DB_DIR" "$BACKUP_DIR"
-    [ -f "$DB_FILE" ] || touch "$DB_FILE"
+    case "$DB_FILE" in
+        *://*|:memory:)
+            # Remote database (e.g. a Turso libsql:// URL) or in-memory: there
+            # is no local file to snapshot, so skip the on-disk preparation.
+            # Backups are still produced via a logical dump (see db:backup).
+            echo ">>> Database is not a local SQLite file ($DB_FILE) - skipping local path prep."
+            ;;
+        *)
+            DB_IS_LOCAL_FILE=1
+            DB_DIR="$(dirname "$DB_FILE")"
+            BACKUP_DIR="${DB_BACKUP_PATH:-/var/www/html/storage/app/backups}"
 
-    chown -R www-data:www-data "$DB_DIR" "$BACKUP_DIR" 2>/dev/null || true
-    chmod -R 775 "$DB_DIR" "$BACKUP_DIR" 2>/dev/null || true
+            echo ">>> Ensuring SQLite paths: $DB_DIR and $BACKUP_DIR"
+            mkdir -p "$DB_DIR" "$BACKUP_DIR"
+            [ -f "$DB_FILE" ] || touch "$DB_FILE"
 
-    # A Render persistent disk is a separate mount at $DB_DIR. If it is not
-    # mounted, everything written there is wiped on the next deploy.
-    DISK_MOUNTED=0
-    if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$DB_DIR" 2>/dev/null; then
-        DISK_MOUNTED=1
-    elif [ "$(stat -c %d "$DB_DIR" 2>/dev/null)" != "$(stat -c %d "$(dirname "$DB_DIR")" 2>/dev/null)" ]; then
-        DISK_MOUNTED=1
-    fi
+            chown -R www-data:www-data "$DB_DIR" "$BACKUP_DIR" 2>/dev/null || true
+            chmod -R 775 "$DB_DIR" "$BACKUP_DIR" 2>/dev/null || true
 
-    if [ "$DISK_MOUNTED" -eq 1 ]; then
-        echo ">>> Persistent storage OK: $DB_DIR is a mounted disk."
-    else
-        echo ">>> ####################################################################"
-        echo ">>> WARNING: $DB_DIR is NOT a persistent disk mount."
-        echo ">>> SQLite data and local backups will be lost on every deploy/restart."
-        echo ">>> Attach a Render disk at that path (Blueprint: render.yaml,"
-        echo ">>> disk name tronmatix-sqlite-data) or set DB_BACKUP_DISK so data"
-        echo ">>> is restored automatically from object storage at boot."
-        echo ">>> ####################################################################"
-    fi
+            # A Render persistent disk is a separate mount at $DB_DIR. If it is not
+            # mounted, everything written there is wiped on the next deploy.
+            DISK_MOUNTED=0
+            if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$DB_DIR" 2>/dev/null; then
+                DISK_MOUNTED=1
+            elif [ "$(stat -c %d "$DB_DIR" 2>/dev/null)" != "$(stat -c %d "$(dirname "$DB_DIR")" 2>/dev/null)" ]; then
+                DISK_MOUNTED=1
+            fi
+
+            if [ "$DISK_MOUNTED" -eq 1 ]; then
+                echo ">>> Persistent storage OK: $DB_DIR is a mounted disk."
+            else
+                echo ">>> ####################################################################"
+                echo ">>> WARNING: $DB_DIR is NOT a persistent disk mount."
+                echo ">>> SQLite data and local backups will be lost on every deploy/restart."
+                echo ">>> Attach a Render disk at that path (Blueprint: render.yaml,"
+                echo ">>> disk name tronmatix-sqlite-data) or set DB_BACKUP_DISK so data"
+                echo ">>> is restored automatically from object storage at boot."
+                echo ">>> ####################################################################"
+            fi
+            ;;
+    esac
 fi
 
 # Clear ALL caches FIRST before re-caching.
@@ -67,7 +80,7 @@ php artisan view:cache || echo "WARN: view:cache failed"
 # (fresh container, missing disk, or a recreated service). This must run
 # BEFORE the pre-deploy backup, so an empty database never replaces the
 # good offsite snapshot.
-if [ "${DB_CONNECTION:-sqlite}" = "sqlite" ] && [ -n "$DB_FILE" ] && [ -n "${DB_BACKUP_DISK:-}" ]; then
+if [ "$DB_IS_LOCAL_FILE" = "1" ] && [ -n "$DB_FILE" ] && [ -n "${DB_BACKUP_DISK:-}" ]; then
     TABLE_COUNT=$(php -r '
         try {
             $pdo = new PDO("sqlite:".$argv[1]);
@@ -86,8 +99,11 @@ if [ "${DB_CONNECTION:-sqlite}" = "sqlite" ] && [ -n "$DB_FILE" ] && [ -n "${DB_
     fi
 fi
 
-# Pre-deploy SQLite backup (safety net before migrations run).
-if [ "${DB_CONNECTION:-sqlite}" = "sqlite" ] && [ -n "$DB_FILE" ] && [ -s "$DB_FILE" ]; then
+# Pre-deploy database backup (safety net before migrations run).
+# Runs for remote/non-file databases (e.g. Turso) and for non-empty local
+# SQLite files. An empty local file is skipped so it never replaces a good
+# offsite snapshot.
+if [ "$DB_IS_LOCAL_FILE" != "1" ] || [ -s "$DB_FILE" ]; then
     echo ">>> Creating pre-deploy database backup..."
     php artisan db:backup || echo "WARN: database backup failed - continuing deploy"
 fi
