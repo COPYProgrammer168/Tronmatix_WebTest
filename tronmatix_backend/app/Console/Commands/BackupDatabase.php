@@ -5,6 +5,8 @@ namespace App\Console\Commands;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Symfony\Component\Process\Exception\ProcessFailedException;
+use Symfony\Component\Process\Process;
 use Throwable;
 
 class BackupDatabase extends Command
@@ -29,9 +31,14 @@ class BackupDatabase extends Command
 
         $filename = 'backup_'.now()->format('Y-m-d_His').'.sql.gz';
         $localPath = $backupDir.DIRECTORY_SEPARATOR.$filename;
+        $driver = DB::connection()->getDriverName();
 
         try {
-            $this->writeDump($localPath);
+            if ($driver === 'pgsql') {
+                $this->writePostgresDump($localPath);
+            } else {
+                $this->writeDump($localPath);
+            }
         } catch (Throwable $e) {
             $this->error('Backup failed: '.$e->getMessage());
             $this->removeLocal($localPath);
@@ -56,6 +63,79 @@ class BackupDatabase extends Command
         $this->removeLocal($localPath);
 
         return self::SUCCESS;
+    }
+
+    /**
+     * Dump a PostgreSQL database with pg_dump, then gzip the plain SQL output
+     * to $localPath. Requires the postgresql-client package (pg_dump).
+     */
+    private function writePostgresDump(string $localPath): void
+    {
+        $connection = DB::connection()->getConfig();
+
+        $host = $connection['host'] ?? '127.0.0.1';
+        $port = $connection['port'] ?? 5432;
+        $database = $connection['database'] ?? 'laravel';
+        $username = $connection['username'] ?? 'postgres';
+        $password = $connection['password'] ?? '';
+        $pgDump = (string) config('db-backup.pg_dump_path', 'pg_dump');
+
+        $plainPath = $localPath.'.partial.sql';
+
+        $env = [];
+        if ($password !== '') {
+            $env['PGPASSWORD'] = $password;
+        }
+
+        $process = new Process([
+            $pgDump,
+            '--host', (string) $host,
+            '--port', (string) $port,
+            '--username', (string) $username,
+            '--no-owner',
+            '--no-acl',
+            '--format=plain',
+            '--clean',
+            '--if-exists',
+            '--file', $plainPath,
+            (string) $database,
+        ]);
+
+        $process->setEnv($env);
+        $process->setTimeout(600);
+
+        try {
+            $process->mustRun();
+        } catch (ProcessFailedException $e) {
+            @unlink($plainPath);
+            throw new \RuntimeException('pg_dump failed: '.$e->getProcess()->getErrorOutput());
+        }
+
+        $in = @fopen($plainPath, 'rb');
+        $out = gzopen($localPath, 'wb');
+
+        if ($in === false || $out === false) {
+            if (is_resource($in)) {
+                fclose($in);
+            }
+            if (is_resource($out)) {
+                gzclose($out);
+            }
+            @unlink($plainPath);
+            @unlink($localPath);
+
+            throw new \RuntimeException('could not gzip the pg_dump output');
+        }
+
+        try {
+            while (! feof($in)) {
+                gzwrite($out, fread($in, 65536));
+            }
+        } finally {
+            fclose($in);
+            gzclose($out);
+            @unlink($plainPath);
+        }
     }
 
     /**

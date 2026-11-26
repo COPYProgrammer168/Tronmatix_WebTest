@@ -49,16 +49,18 @@ RUN composer dump-autoload --optimize --no-scripts
 # ==============================
 FROM php:8.4-apache
 
-# pdo_sqlite + sqlite3 ship with the official PHP image. No PostgreSQL
-# client tools are needed for the SQLite deployment.
+# pdo_sqlite + sqlite3 ship with the official PHP image. pdo_pgsql and the
+# postgresql-client (pg_dump) are installed for the Neon/PostgreSQL database.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpng-dev libjpeg-dev libfreetype6-dev \
     libzip-dev libicu-dev libonig-dev libxml2-dev \
+    libpq-dev \
+    postgresql-client \
     unzip zip git curl \
     && docker-php-ext-configure gd --with-freetype --with-jpeg \
     && docker-php-ext-install -j$(nproc) \
         gd intl mbstring exif pcntl bcmath zip \
-        pdo_mysql \
+        pdo_mysql pdo_pgsql \
         soap sockets opcache \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 

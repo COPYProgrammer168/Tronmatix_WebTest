@@ -9,12 +9,12 @@
 # The frontend static site is managed separately, as before.
 #
 # IMPORTANT
-# - The backend needs a paid plan for a persistent disk. Without the disk
-#   every deploy starts with an empty SQLite file.
+# - The database is Neon PostgreSQL. Set DB_URL (sync: false) in the Render
+#   Dashboard to the Neon connection string, e.g.
+#   postgresql://USER:PASSWORD@ep-xxxx-pooler.REGION.aws.neon.tech/DBNAME?sslmode=require
 # - Set the "sync: false" secrets in the Render Dashboard.
-# - Backups are also uploaded to R2 (database-backups/latest.sqlite) and
-#   restored automatically at boot if the SQLite file is empty, so data
-#   survives even if the disk is lost or misconfigured.
+# - Backups (php artisan db:backup) are gzipped SQL dumps uploaded to the
+#   "backups" disk (R2). No persistent disk is required with Neon.
 # =============================================================================
 
 services:
@@ -58,19 +58,13 @@ services:
         value: warning
 
       - key: DB_CONNECTION
-        value: sqlite
-      - key: DB_DATABASE
-        value: /var/www/html/storage/data/database.sqlite
-      - key: DB_FOREIGN_KEYS
-        value: "true"
-      - key: DB_BUSY_TIMEOUT
-        value: "5000"
-      - key: DB_JOURNAL_MODE
-        value: WAL
-      - key: DB_SYNCHRONOUS
-        value: NORMAL
+        value: pgsql
+      - key: DB_URL
+        sync: false
+      - key: DB_SSLMODE
+        value: require
       - key: DB_BACKUP_PATH
-        value: /var/www/html/storage/data/backups
+        value: /var/www/html/storage/app/backups
       - key: DB_BACKUP_KEEP_LAST
         value: "10"
       - key: DB_BACKUP_DISK
@@ -216,8 +210,3 @@ services:
 
       - key: DEV_PORTAL_KEY
         sync: false
-
-    disk:
-      name: tronmatix-sqlite-data
-      mountPath: /var/www/html/storage/data
-      sizeGB: 1
